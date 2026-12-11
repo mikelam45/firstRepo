@@ -28,12 +28,7 @@ podman info   # should report rootless (optional if you use --local / HTTPS venv
 
 `python3-venv` + `python3-pip` are required for `./deploy-vps.sh --https` (venv path). Without them you get `.venv/bin/python: No module named pip`.
 
-For HTTPS you will also need Caddy (the deploy script can install it):
-
-```bash
-# optional manual install; otherwise: ./deploy-vps.sh --https installs via apt
-sudo apt-get install -y caddy
-```
+For HTTPS you will also need Caddy. `./deploy-vps.sh --https` installs **official Caddy >= 2.10** (Cloudsmith). Ubuntu’s `apt install caddy` is **2.6.x**. That build advertises HTTP/3 and answers an unmatched TLS name with **alert 80** (`internal_error`), which Chrome shows as **SSL_ERROR_INTERNAL_ERROR_ALERT** and then refuses to load the site. Do not rely on the distro package.
 
 ## 2. First clone (required — creates `~/lingocoach`)
 
@@ -252,9 +247,11 @@ What `--https` does:
 
 1. Starts the app (Podman, `./restart.sh`, or **systemd unit** with `--systemd`) bound to **`127.0.0.1:18066`** only (so Caddy can bind public **8066**).
 2. Sets `LINGOCOACH_HTTPS=1` so the TOTP `lc_session` cookie gets the **Secure** flag (and trusts `X-Forwarded-Proto` from the proxy).
-3. Renders `Caddyfile.template` → `/etc/caddy/Caddyfile` with your domain and ports (validates with `caddy validate`).
-4. Enables/reloads Caddy. Caddy obtains a Let's Encrypt certificate (HTTP-01 on **:80**), serves **`https://YOUR_DOMAIN:8066/`**, and redirects plain **HTTP :80** → that HTTPS URL.
-5. Does **not** enable HSTS (HSTS would push browsers to `:443`, which this layout does not serve).
+3. Installs official **Caddy >= 2.10** when the installed binary is older (Ubuntu 2.6.x is not enough).
+4. Renders `Caddyfile.template` → `/etc/caddy/Caddyfile` with your domain and ports (validates with `caddy validate`) and restarts Caddy.
+5. Caddy obtains a Let's Encrypt certificate (HTTP-01 on **:80**), serves **`https://YOUR_DOMAIN:8066/`**, and redirects plain **HTTP :80** → that HTTPS URL. The site address is exactly `https://YOUR_DOMAIN:8066`. `default_sni` and `fallback_sni` are that same hostname, so a ClientHello with no SNI or with the raw IP still presents this certificate instead of aborting.
+6. Speaks **TLS 1.2 and TLS 1.3**, **HTTP/1.1 and HTTP/2 only** (HTTP/3 / QUIC is off). The response sends `Alt-Svc: clear` and does **not** send HSTS. UDP 8066 is not required.
+7. Checks `https://127.0.0.1:8066` with openssl: the handshake must not be `alert internal error`, the certificate subject must be your domain (not Caddy’s internal CA), and the headers must not include `Strict-Transport-Security` or `alt-svc: h3`.
 
 **Why `--systemd`:** a bare `./deploy-vps.sh --https` backgrounds uvicorn with `nohup`. If that process dies, **Caddy stays up and clients see 502**. The venv unit (`lingocoach.service`) restarts the app on failure and after reboot.
 
@@ -275,7 +272,91 @@ Companion-only (app already running on loopback): set `LINGOCOACH_DOMAIN` and re
 
 Template: `voice-chat/Caddyfile.template` (placeholders only; no hardcoded “default” domain in the script — the example above is documentation for the operator’s host).
 
-**ACME note:** HTTP-01 needs **:80**. If :80 cannot be opened, use DNS challenge or TLS-ALPN (advanced; not the default path in `deploy-vps.sh`).
+**ACME note:** HTTP-01 needs **:80**. If :80 cannot be opened, use DNS challenge or TLS-ALPN (advanced; not the default path in `deploy-vps.sh`). Do not switch the site to `tls internal` — that is a private CA, and a missing public certificate is what makes Caddy send TLS alert 80.
+
+### Chrome `SSL_ERROR_INTERNAL_ERROR_ALERT`
+
+That page is a **TLS handshake fatal alert** (`internal_error`, alert **80**), not an application error. Caddy sends it when it has **no certificate for the ClientHello name**. On the current host this was reproduced directly:
+
+- `openssl` / `curl` to `https://103-195-5-86.as-cloud-xip.com:8066/` with that hostname as SNI **succeeds** (Let’s Encrypt, `CN=103-195-5-86.as-cloud-xip.com`, TLS 1.2 and 1.3, HTTP/2). There is **no** `Strict-Transport-Security` header.
+- The same port with **no SNI**, or with SNI `103.195.5.86`, returns **`alert internal error`** (alert 80). Chrome shows that as `SSL_ERROR_INTERNAL_ERROR_ALERT` and will not load the site. Browsers omit SNI when the URL is the raw IP.
+- Every response also sent `alt-svc: h3=":8066"; ma=2592000`. That tells the browser to use HTTP/3 on UDP 8066 for 30 days. A failed QUIC handshake on that port surfaces as the same Chrome error and does not fall back.
+
+`:443` on this host accepts TCP and then **times out** during the handshake (no alert). This app is **`https://103-195-5-86.as-cloud-xip.com:8066/`**, not `https://103-195-5-86.as-cloud-xip.com/`.
+
+On the VPS, after pulling this commit:
+
+```bash
+cd ~/lingocoach
+git fetch origin
+git checkout cursor/enhance-lingocoach-prd-aecd
+git pull origin cursor/enhance-lingocoach-prd-aecd
+cd voice-chat
+./deploy-vps.sh --https --systemd
+```
+
+That upgrades Caddy if it is older than 2.10, writes `/etc/caddy/Caddyfile`, restarts `caddy.service`, and refuses to finish if the loopback handshake is still alert 80.
+
+Caddy only (app already healthy on `127.0.0.1:18066`):
+
+```bash
+cd ~/lingocoach/voice-chat
+./deploy-vps.sh --https
+# equivalent once /etc/caddy/Caddyfile is the rendered file:
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl restart caddy
+sudo systemctl is-active caddy
+```
+
+`systemctl reload caddy` is enough when the unit is already active and you only changed the Caddyfile. Prefer `restart` if reload returns an error.
+
+Confirm from the VPS (expect a certificate for the hostname, TLS 1.2 or 1.3, and **no** `alert internal error`):
+
+```bash
+echo | openssl s_client -connect 127.0.0.1:8066 \
+  -servername 103-195-5-86.as-cloud-xip.com 2>&1 \
+  | egrep 'subject=|issuer=|Protocol|Cipher|Verify return|alert'
+
+# This used to be alert 80. It must now present the same hostname certificate.
+echo | openssl s_client -connect 127.0.0.1:8066 2>&1 \
+  | egrep 'subject=|issuer=|Protocol|alert'
+
+echo | openssl s_client -connect 127.0.0.1:8066 \
+  -servername 103.195.5.86 2>&1 \
+  | egrep 'subject=|issuer=|alert'
+
+curl -sI --connect-timeout 5 --max-time 15 \
+  https://103-195-5-86.as-cloud-xip.com:8066/health
+```
+
+`curl` must **not** show `strict-transport-security` or `alt-svc: h3`. `alt-svc: clear` is expected. A 401 from `/health` is the TOTP gate, not a TLS failure.
+
+Reissue only if the subject is wrong, the issuer is `Caddy Local Authority`, or the handshake is still alert 80 after the restart. This spends a Let’s Encrypt issuance:
+
+```bash
+sudo systemctl stop caddy
+sudo rm -rf /var/lib/caddy/.local/share/caddy/certificates
+sudo systemctl start caddy
+sudo journalctl -u caddy -n 80 --no-pager
+```
+
+Do not delete `/var/lib/caddy/.local/share/caddy/acme` (the account) unless the log says the account itself is unusable. Rate limits apply. Do not print `~/lingocoach.env`.
+
+**Chrome after the server is fixed.** Retry `https://103-195-5-86.as-cloud-xip.com:8066/`. Use that hostname, not `https://103.195.5.86:8066/`.
+
+If Chrome still blocks the host, a cached policy from the earlier Caddyfile (HSTS `max-age=31536000` on port 443) forces `https://103-195-5-86.as-cloud-xip.com/` **without** `:8066`, and that port does not complete TLS. Clear **this host only**:
+
+1. Open `chrome://net-internals/#hsts`.
+2. Under **Delete domain security policies**, enter `103-195-5-86.as-cloud-xip.com` and press Delete.
+3. Under **Query domain**, enter the same name. It should report that no policy exists.
+
+If Chrome cached `h3=":8066"` and still dies before it can see `Alt-Svc: clear`:
+
+1. Open `chrome://flags/#enable-quic` and set it to **Disabled**.
+2. Load `https://103-195-5-86.as-cloud-xip.com:8066/` once.
+3. Set the flag back to **Default**.
+
+The new listener does not advertise HTTP/3, so the next successful response clears that cache.
 
 **Migrating from an older 443-only Caddy layout:** re-run `./deploy-vps.sh --https` with `LINGOCOACH_DOMAIN` set. The new Caddyfile listens on **8066** for TLS and moves the app to **18066**. Open **8066/tcp** (and **80**); you no longer need public **443** for this pattern. If a previous HTTP-only app was published on public 8066, stop it first (the script’s Podman/restart path does this).
 

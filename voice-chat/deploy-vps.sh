@@ -14,6 +14,7 @@
 #   ./deploy-vps.sh --install-service  # alias for --systemd (venv unit)
 #   ./deploy-vps.sh --local      # force restart.sh path (no container)
 #   ./deploy-vps.sh --https      # Caddy TLS on :8066 → 127.0.0.1:18066
+#                                # (Caddy >= 2.10, HTTP/1.1+HTTP/2, no HTTP/3, no HSTS)
 #   ./deploy-vps.sh --https --systemd   # recommended: unit + Caddy (survives reboot)
 #   LINGOCOACH_DOMAIN=103-195-5-86.as-cloud-xip.com ./deploy-vps.sh --https
 #   PORT=8066 ./deploy-vps.sh
@@ -179,7 +180,7 @@ render_caddyfile() {
   local domain="$1"
   local template="${SCRIPT_DIR}/Caddyfile.template"
   local out="$2"
-  local email_block=""
+  local email_line=""
   local email="${LINGOCOACH_ACME_EMAIL:-${ACME_EMAIL:-}}"
 
   [[ -f "$template" ]] || {
@@ -187,14 +188,26 @@ render_caddyfile() {
     exit 1
   }
 
+  # One global options block only. The email line is inserted inside it.
   if [[ -n "$email" ]]; then
-    # Let's Encrypt account contact (optional but recommended).
-    email_block=$(printf '{\n\temail %s\n}\n' "$email")
+    if [[ "$email" == *$'\n'* || "$email" == *" "* || "$email" == *"{"* || "$email" == *"}"* ]]; then
+      echo "Invalid ACME email (whitespace or braces)." >&2
+      exit 1
+    fi
+    if [[ ! "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+      echo "Invalid ACME email." >&2
+      exit 1
+    fi
+    email_line="$(printf '\temail %s' "$email")"
   fi
 
   # Substitute placeholders. Domain must not contain spaces or newlines.
-  if [[ "$domain" == *" "* || "$domain" == *$'\n'* ]]; then
-    echo "Invalid domain (whitespace)." >&2
+  if [[ "$domain" == *" "* || "$domain" == *$'\n'* || "$domain" == *"{"* || "$domain" == *"}"* ]]; then
+    echo "Invalid domain (whitespace or braces)." >&2
+    exit 1
+  fi
+  if [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "Invalid domain (use letters, digits, dots, and hyphens only)." >&2
     exit 1
   fi
   if [[ ! "$HTTPS_PORT" =~ ^[0-9]+$ || ! "$INTERNAL_PORT" =~ ^[0-9]+$ ]]; then
@@ -212,8 +225,85 @@ render_caddyfile() {
   content="${content//__LINGOCOACH_DOMAIN__/${domain}}"
   content="${content//__HTTPS_PORT__/${HTTPS_PORT}}"
   content="${content//__INTERNAL_PORT__/${INTERNAL_PORT}}"
-  content="${content//__ACME_EMAIL_BLOCK__/${email_block}}"
-  printf '%s\n' "$content" >"$out"
+  content="${content//__ACME_EMAIL_LINE__/${email_line}}"
+  # Opening /dev/stdout for redirect fails with ENXIO when stdout is a pipe.
+  if [[ "$out" == "/dev/stdout" ]]; then
+    printf '%s\n' "$content"
+  else
+    printf '%s\n' "$content" >"$out"
+  fi
+}
+
+# Installed Caddy version (empty if caddy is missing). "v2.6.2 h1:…" → 2.6.2.
+caddy_version_string() {
+  command -v caddy >/dev/null 2>&1 || return 1
+  caddy version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1
+}
+
+# True when $1 >= $2 (both dotted versions). Empty $1 is not new enough.
+caddy_version_at_least() {
+  local have="$1" want="$2"
+  [[ -n "$have" ]] || return 1
+  printf '%s\n%s\n' "$want" "$have" | sort -C -V
+}
+
+# Ubuntu's caddy package is 2.6.x: it advertises HTTP/3 and answers an unmatched
+# SNI with TLS alert 80 (Chrome: SSL_ERROR_INTERNAL_ERROR_ALERT). Official
+# stable (>= 2.10) accepts this Caddyfile (fallback_sni, protocols h1 h2).
+install_official_caddy() {
+  local keyring="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+  local list="/etc/apt/sources.list.d/caddy-stable.list"
+  local tmp
+  if ! command -v sudo >/dev/null 2>&1; then
+    echo "sudo + apt required to install Caddy >= 2.10, or install it yourself and re-run." >&2
+    exit 1
+  fi
+  echo "LingoCoach: installing official Caddy stable (need >= 2.10 for a Chrome-safe :${HTTPS_PORT} listener)…"
+  sudo apt-get update
+  sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+  tmp="$(mktemp)"
+  curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "$tmp"
+  sudo rm -f "$keyring"
+  sudo gpg --batch --yes --dearmor -o "$keyring" "$tmp"
+  rm -f "$tmp"
+  curl -fsSL 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee "$list" >/dev/null
+  sudo chmod o+r "$keyring" "$list"
+  # Keep apt from later replacing this with Ubuntu's older caddy.
+  sudo tee /etc/apt/preferences.d/caddy-official >/dev/null <<'EOF'
+Package: caddy
+Pin: origin dl.cloudsmith.io
+Pin-Priority: 990
+EOF
+  sudo apt-get update
+  if ! sudo apt-get install -y caddy; then
+    echo "LingoCoach: apt install caddy returned an error (the unit may have failed to start)." >&2
+    echo "  Continuing if the caddy binary itself is present." >&2
+    command -v caddy >/dev/null 2>&1 || exit 1
+  fi
+}
+
+ensure_caddy() {
+  local ver
+  ver="$(caddy_version_string || true)"
+  if caddy_version_at_least "$ver" "2.10.0"; then
+    echo "LingoCoach: Caddy ${ver} (>= 2.10)."
+    return 0
+  fi
+  if [[ -n "$ver" ]]; then
+    echo "LingoCoach: Caddy ${ver} is older than 2.10.0."
+    echo "  That build sends TLS alert internal_error when SNI does not match a certificate,"
+    echo "  and it advertises HTTP/3 (alt-svc h3) on :${HTTPS_PORT}. Chrome reports"
+    echo "  SSL_ERROR_INTERNAL_ERROR_ALERT and stops loading the site."
+  else
+    echo "LingoCoach: Caddy is not installed."
+  fi
+  install_official_caddy
+  ver="$(caddy_version_string || true)"
+  if ! caddy_version_at_least "$ver" "2.10.0"; then
+    echo "Caddy ${ver:-missing} is still older than 2.10.0. The Chrome-safe Caddyfile was not installed." >&2
+    exit 1
+  fi
+  echo "LingoCoach: Caddy ${ver} is installed."
 }
 
 # Run a command with sudo when /etc/caddy is not writable as this user.
@@ -253,15 +343,7 @@ install_caddy_https() {
     echo "LingoCoach: no ACME email (optional: LINGOCOACH_ACME_EMAIL=you@example.com)."
   fi
 
-  if ! command -v caddy >/dev/null 2>&1; then
-    echo "LingoCoach: installing Caddy (apt)…"
-    if ! command -v sudo >/dev/null 2>&1; then
-      echo "sudo + apt required to install Caddy, or install Caddy yourself and re-run." >&2
-      exit 1
-    fi
-    sudo apt-get update
-    sudo apt-get install -y caddy
-  fi
+  ensure_caddy
 
   # Caddy must own public HTTPS_PORT (8066). A leftover uvicorn/HTTP deploy on
   # 0.0.0.0:8066 makes systemctl start fail with "address already in use".
@@ -312,10 +394,106 @@ install_caddy_https() {
   fi
 
   echo "LingoCoach: Caddy is active. Visit https://${domain}:${HTTPS_PORT}/"
-  echo "  ACME HTTP-01 uses :80 (keep 80/tcp open). Public TLS is :${HTTPS_PORT}."
-  echo "  ufw: allow 80/tcp + ${HTTPS_PORT}/tcp. Do not leave a prior plain-HTTP app on public ${HTTPS_PORT}."
+  echo "  ACME HTTP-01 uses :80 (keep 80/tcp open). Public TLS is :${HTTPS_PORT} (HTTP/1.1 + HTTP/2, no HTTP/3, no HSTS)."
+  echo "  ufw: allow 80/tcp + ${HTTPS_PORT}/tcp. UDP ${HTTPS_PORT} is not required."
   echo "  App stays on 127.0.0.1:${INTERNAL_PORT}; that port stays closed to the internet."
   echo "  If external curl hangs on :${HTTPS_PORT} (TCP connect timeout) while :80 redirects: open TCP ${HTTPS_PORT} in the cloud provider panel (ufw alone is not enough). See DEPLOY-VPS.md."
+  confirm_public_tls "$domain"
+}
+
+# After reload, the public name must complete a handshake (not TLS alert 80),
+# the certificate must be for that name (not Caddy's internal CA), and the
+# response must not advertise HSTS or HTTP/3.
+confirm_public_tls() {
+  local domain="$1"
+  local attempt
+  if ! command -v openssl >/dev/null 2>&1; then
+    echo "LingoCoach: openssl is required to confirm the TLS listener." >&2
+    echo "  sudo apt-get install -y openssl" >&2
+    exit 1
+  fi
+  echo "LingoCoach: confirming TLS on 127.0.0.1:${HTTPS_PORT} (up to 30s)…"
+  for ((attempt = 1; attempt <= 30; attempt++)); do
+    if public_tls_ready "$domain" 2>/dev/null; then
+      echo "LingoCoach: TLS ok for ${domain}:${HTTPS_PORT} (no internal_error alert, no HSTS, no HTTP/3)."
+      return 0
+    fi
+    sleep 1
+  done
+  public_tls_ready "$domain" || true
+  echo "LingoCoach: TLS check failed for https://${domain}:${HTTPS_PORT}/" >&2
+  echo "  Chrome SSL_ERROR_INTERNAL_ERROR_ALERT is TLS alert 80 from Caddy." >&2
+  echo "  See DEPLOY-VPS.md → Chrome SSL_ERROR_INTERNAL_ERROR_ALERT." >&2
+  echo "  sudo journalctl -u caddy -n 80 --no-pager" >&2
+  exit 1
+}
+
+# Named SNI, empty SNI, and (when DNS resolves) the raw IP must all present
+# the hostname certificate. An unmatched name used to be alert 80.
+public_tls_ready() {
+  local domain="$1" ip
+  tls_probe_ok "$domain" "$domain" "SNI ${domain}" || return 1
+  tls_probe_ok "$domain" "" "no SNI" || return 1
+  tls_headers_ok "$domain" || return 1
+  ip="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}' || true)"
+  if [[ -n "$ip" && "$ip" != "$domain" ]]; then
+    tls_probe_ok "$domain" "$ip" "SNI ${ip}" || return 1
+  fi
+  return 0
+}
+
+# $1 domain that must appear in the certificate subject
+# $2 SNI (empty = omit -servername)
+# $3 label for errors
+tls_probe_ok() {
+  local domain="$1" sni="$2" label="$3" out subj iss
+  if [[ -n "$sni" ]]; then
+    out="$(timeout 8 openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" -servername "$sni" </dev/null 2>&1 || true)"
+  else
+    out="$(timeout 8 openssl s_client -connect "127.0.0.1:${HTTPS_PORT}" </dev/null 2>&1 || true)"
+  fi
+  if printf '%s\n' "$out" | grep -E -q 'alert internal error|alert number 80'; then
+    echo "LingoCoach: TLS alert internal_error (${label})." >&2
+    return 1
+  fi
+  subj="$(printf '%s\n' "$out" | grep -F 'subject=' | head -n1 || true)"
+  iss="$(printf '%s\n' "$out" | grep -F 'issuer=' | head -n1 || true)"
+  if [[ "$subj" != *"$domain"* ]]; then
+    echo "LingoCoach: TLS ${label} did not present a certificate for ${domain} (subject: ${subj:-none})." >&2
+    return 1
+  fi
+  if [[ "$iss" == *"Caddy Local"* || "$iss" == *"caddy.local"* ]]; then
+    echo "LingoCoach: TLS ${label} is using Caddy's internal CA, not a public certificate." >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$out" | grep -E -q 'Protocol +: TLSv1\.[23]|New, TLSv1\.[23]'; then
+    echo "LingoCoach: TLS ${label} is not TLS 1.2 or 1.3." >&2
+    return 1
+  fi
+  return 0
+}
+
+tls_headers_ok() {
+  local domain="$1" hdrs
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "LingoCoach: curl is required to confirm response headers." >&2
+    return 1
+  fi
+  hdrs="$(timeout 10 curl -skI --connect-timeout 5 --max-time 8 \
+    "https://127.0.0.1:${HTTPS_PORT}/health" -H "Host: ${domain}" || true)"
+  if [[ -z "$hdrs" ]]; then
+    echo "LingoCoach: no HTTPS response headers from 127.0.0.1:${HTTPS_PORT}." >&2
+    return 1
+  fi
+  if printf '%s\n' "$hdrs" | grep -qi '^strict-transport-security:'; then
+    echo "LingoCoach: response still sends Strict-Transport-Security (would pin browsers to :443)." >&2
+    return 1
+  fi
+  if printf '%s\n' "$hdrs" | grep -Eqi '^alt-svc:.*h3'; then
+    echo "LingoCoach: response still advertises HTTP/3 (alt-svc h3). Chrome can then fail the handshake." >&2
+    return 1
+  fi
+  return 0
 }
 
 run_local() {
@@ -497,6 +675,18 @@ install_venv_systemd() {
   health_check
   echo "LingoCoach: day-2 ops → ./lingocoachctl.sh status|restart|stop|stop-all|qr"
 }
+
+# Render the Caddyfile and exit. Used by tests; not a deploy.
+if [[ "${LINGOCOACH_PRINT_CADDYFILE:-}" == "1" && "$HTTPS" -eq 0 && "$INSTALL_SERVICE" -eq 0 ]]; then
+  _print_domain="$(resolve_domain)"
+  if [[ -z "$_print_domain" ]]; then
+    echo "LINGOCOACH_PRINT_CADDYFILE requires LINGOCOACH_DOMAIN." >&2
+    exit 1
+  fi
+  refuse_placeholder_domain "$_print_domain"
+  render_caddyfile "$_print_domain" /dev/stdout
+  exit 0
+fi
 
 # --- entry ---
 # Fail fast on --https before binding the app to loopback / rewriting units.
