@@ -132,7 +132,9 @@ Google Authenticator → **+** → **Scan a QR code**, pointed at the white SVG 
 
 **If the page is opened on the iPhone:** tap **Open in Google Authenticator** (`otpauth://` deep link). iOS may still offer Passwords; if so, Cancel and use the setup key. After restart/deploy, remint with `./lingocoachctl.sh qr` (or `new-qr`) and use the newly printed URL — do not reuse an older `?token=` from chat/history. The token is stored **hashed** in gitignored `voice-chat/.totp_qr_token` (mode 600), expires in ~20 minutes, is **replaced on every remint**, and is **invalidated after the first successful page load**. A refresh or second visit returns 404.
 
-When `LINGOCOACH_TOTP_SECRET` / `TOTP_SECRET` / `.totp_secret` is absent, the gate stays off (open access). On a public VPS, keep the secret set.
+When `LINGOCOACH_TOTP_SECRET` / `TOTP_SECRET` / `.totp_secret` is absent, the gate stays off and the process still starts, including local `127.0.0.1`. **A public host must set `LINGOCOACH_TOTP_SECRET`.** Without it anyone can open the app. Turns and reviews then share a per-IP cap and a process-wide cap that do not trust `X-Client-Id` (30 turns / 10 minutes and 90 process-wide; 40 reviews / 30 minutes and 120 process-wide). That cap is a backstop, not a login gate.
+
+Login guesses are limited too: 5 failures per IP and 40 process-wide per 15 minutes, then HTTP 429. An accepted code cannot mint a second session while it is still inside the current window. Pull and restart picks this up. Do not rotate the Authenticator secret for this change.
 
 ## 4a. HTTP-only on 8066
 

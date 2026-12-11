@@ -62,7 +62,10 @@ def test_enabled_menu_matches_catalogue():
     assert hotel["enabled"] is False
 
 
-def test_modes_on_all_four_coaches_and_scenes():
+def test_modes_on_all_four_coaches_and_scenes(monkeypatch):
+    # Spend is per IP, not X-Client-Id. This matrix is wider than the cap.
+    monkeypatch.setattr("app.limits.TURN_IP_LIMIT", 10_000)
+    monkeypatch.setattr("app.limits.TURN_GLOBAL_LIMIT", 10_000)
     scenes = list(MENU_IDS)
     for partner_id in CHOOSABLE_IDS:
         for scenario_id in scenes:

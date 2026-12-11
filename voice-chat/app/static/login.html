@@ -98,6 +98,7 @@
         label: "One-time code",
         submit: "Unlock",
         bad: "That code is not valid. Use the current 30-second code, and check that your phone and the server agree on the time.",
+        limited: "Too many tries. Wait a moment and try again.",
         network: "Network error. Try again.",
       },
       cmn: {
@@ -105,6 +106,7 @@
         label: "一次性验证码",
         submit: "解锁",
         bad: "验证码无效。请使用当前 30 秒内显示的验证码，并确认手机与服务器时间一致。",
+        limited: "尝试次数过多。请稍等后再试。",
         network: "网络错误，请重试。",
       },
       yue: {
@@ -112,6 +114,7 @@
         label: "一次性密碼",
         submit: "解鎖",
         bad: "密碼唔啱。請用而家呢 30 秒顯示嗰個，同埋睇下手機同伺服器時間係咪一致。",
+        limited: "試得太多。等一陣再試。",
         network: "網絡錯誤，請再試。",
       },
     };
@@ -163,7 +166,12 @@
           window.location.replace("/");
           return;
         }
-        err.textContent = (I18N[lang] || I18N.en).bad;
+        const copy = I18N[lang] || I18N.en;
+        if (response.status === 429) {
+          err.textContent = copy.limited;
+          return;
+        }
+        err.textContent = copy.bad;
       } catch (_) {
         err.textContent = (I18N[lang] || I18N.en).network;
       } finally {

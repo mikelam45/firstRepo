@@ -58,8 +58,9 @@ if [[ "$loaded" -eq 0 ]]; then
   echo "LingoCoach: no OpenRouter key. Replies use offline examples."
 fi
 
-# Optional TOTP: prefer existing env, else load from the same env files (never echo).
+# TOTP: prefer existing env, else load from the same env files (never echo).
 # Alias TOTP_SECRET is accepted by the app; LINGOCOACH_TOTP_SECRET wins.
+# Unset does not refuse to boot (local 127.0.0.1 stays open). A public host must set it.
 if [[ -z "${LINGOCOACH_TOTP_SECRET:-}" ]]; then
   for file in "${candidates[@]}"; do
     if load_env_assignment "$file" LINGOCOACH_TOTP_SECRET 0; then
@@ -73,7 +74,7 @@ fi
 if [[ -n "${LINGOCOACH_TOTP_SECRET:-}" || -n "${TOTP_SECRET:-}" || -f .totp_secret ]]; then
   echo "LingoCoach: TOTP gate will be enabled."
 else
-  echo "LingoCoach: TOTP not configured (optional: set LINGOCOACH_TOTP_SECRET or run .venv/bin/python -m app.totp_setup)."
+  echo "LingoCoach: TOTP not configured. Local access stays open. A public host must set LINGOCOACH_TOTP_SECRET."
 fi
 
 LINGOCOACH_STOP_VERBOSE=1 stop_existing_server

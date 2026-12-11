@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pyotp
@@ -9,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import totp_gate
+from app.limits import TOTP_IP_WINDOW_S
 from app.totp_setup import main as totp_setup_main
 from app.main import app
 
@@ -407,6 +412,173 @@ def test_logout_without_cookie_still_redirects(monkeypatch):
     response = client.post("/logout")
     assert response.status_code == 303
     assert response.headers.get("location") == "/login"
+
+
+def _client_at(ip: str) -> TestClient:
+    """ASGI peer address. Starlette's TestClient always uses host ``testclient``."""
+
+    async def application(scope, receive, send):
+        if scope["type"] in {"http", "websocket"}:
+            scope = dict(scope)
+            scope["client"] = (ip, 50000)
+        await app(scope, receive, send)
+
+    return TestClient(application)
+
+
+def _assert_secret_and_code_absent(blob: str, *needles: str) -> None:
+    for needle in needles:
+        assert needle not in blob
+
+
+def test_totp_five_failures_then_429_and_correct_code_stays_hidden(monkeypatch):
+    """Five bad guesses lock the IP. A correct code during lockout is still 429."""
+    _enable(monkeypatch)
+    client = _client_at("203.0.113.10")
+    code = pyotp.TOTP(TEST_SECRET).now()
+    for _ in range(5):
+        bad = client.post("/api/totp/verify", json={"code": "135790"})
+        assert bad.status_code == 401
+        assert bad.json()["error"] == "invalid_code"
+        _assert_secret_and_code_absent(bad.text, TEST_SECRET, "135790", code)
+    locked = client.post("/api/totp/verify", json={"code": code})
+    assert locked.status_code == 429
+    assert locked.json() == {"error": "too_many_attempts"}
+    retry = int(locked.headers["retry-after"])
+    assert 1 <= retry <= TOTP_IP_WINDOW_S + 1
+    _assert_secret_and_code_absent(locked.text, TEST_SECRET, code, "135790")
+    # Still locked: the correct code did not clear the counter or open a session.
+    again = client.post("/api/totp/verify", json={"code": code})
+    assert again.status_code == 429
+    assert totp_gate.COOKIE_NAME not in (again.headers.get("set-cookie") or "")
+
+    other = _client_at("203.0.113.11")
+    other_bad = other.post("/api/totp/verify", json={"code": "246801"})
+    assert other_bad.status_code == 401
+    opened = other.post("/api/totp/verify", json={"code": code})
+    assert opened.status_code == 200
+    assert opened.json() == {"ok": True}
+
+
+def test_totp_global_failure_ceiling_blocks_a_fresh_ip(monkeypatch):
+    """Rotating source addresses still hits the process-wide guess cap."""
+    _enable(monkeypatch)
+    monkeypatch.setattr("app.limits.TOTP_GLOBAL_FAILURES", 3)
+    code = pyotp.TOTP(TEST_SECRET).now()
+    for index in range(3):
+        client = _client_at(f"203.0.113.{index + 1}")
+        response = client.post("/api/totp/verify", json={"code": "135790"})
+        assert response.status_code == 401
+        _assert_secret_and_code_absent(response.text, TEST_SECRET, code, "135790")
+    fresh = _client_at("203.0.113.50")
+    blocked = fresh.post("/api/totp/verify", json={"code": code})
+    assert blocked.status_code == 429
+    assert blocked.json() == {"error": "too_many_attempts"}
+    _assert_secret_and_code_absent(blocked.text, TEST_SECRET, code)
+
+
+def test_totp_lockout_expires_with_the_window(monkeypatch):
+    _enable(monkeypatch)
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr("app.limits.time.monotonic", lambda: clock["now"])
+    client = TestClient(app)
+    for _ in range(5):
+        assert client.post("/api/totp/verify", json={"code": "135790"}).status_code == 401
+    assert client.post("/api/totp/verify", json={"code": "135790"}).status_code == 429
+    clock["now"] += TOTP_IP_WINDOW_S + 1
+    assert client.post("/api/totp/verify", json={"code": "135790"}).status_code == 401
+
+
+def test_accepted_code_cannot_be_reused_later_window_can(monkeypatch):
+    _enable(monkeypatch)
+    fixed = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(totp_gate, "_now_utc", lambda: fixed)
+    totp = pyotp.TOTP(TEST_SECRET)
+    code = totp.at(fixed)
+    client = TestClient(app)
+    first = client.post("/api/totp/verify", json={"code": code})
+    assert first.status_code == 200
+    set_cookie = first.headers.get("set-cookie") or ""
+    assert "HttpOnly" in set_cookie
+    assert "samesite=lax" in set_cookie.lower()
+    assert "max-age=2400" in set_cookie.lower()
+    assert totp_gate._accepted
+    for stored in totp_gate._accepted:
+        assert stored != code
+        assert len(stored) == 64
+    replay = client.post("/api/totp/verify", json={"code": f"{code[:3]} {code[3:]}"})
+    assert replay.status_code == 401
+    assert replay.json()["error"] == "invalid_code"
+    assert "set-cookie" not in {name.lower() for name in replay.headers}
+    _assert_secret_and_code_absent(replay.text, TEST_SECRET, code)
+
+    later = fixed + timedelta(seconds=totp_gate.PERIOD_SECONDS)
+    monkeypatch.setattr(totp_gate, "_now_utc", lambda: later)
+    later_code = totp.at(later)
+    assert later_code != code
+    # The first code is still inside valid_window, but it was already accepted.
+    assert client.post("/api/totp/verify", json={"code": code}).status_code == 401
+    opened = client.post("/api/totp/verify", json={"code": later_code})
+    assert opened.status_code == 200
+    assert opened.json() == {"ok": True}
+
+
+def test_totp_secret_and_code_never_logged(monkeypatch, caplog):
+    _enable(monkeypatch)
+    caplog.set_level(logging.DEBUG)
+    code = pyotp.TOTP(TEST_SECRET).now()
+    client = TestClient(app)
+    bad = client.post("/api/totp/verify", json={"code": "135790"})
+    ok = client.post("/api/totp/verify", json={"code": code})
+    assert bad.status_code == 401
+    assert ok.status_code == 200
+    blob = "\n".join(
+        [caplog.text, bad.text, ok.text]
+        + [record.getMessage() for record in caplog.records]
+        + [str(record.args) for record in caplog.records]
+    )
+    _assert_secret_and_code_absent(blob, TEST_SECRET, code, "135790")
+    assert "result=invalid_code" in caplog.text
+    assert "result=ok" in caplog.text
+
+
+def test_login_page_says_too_many_tries(monkeypatch):
+    _enable(monkeypatch)
+    html = TestClient(app).get("/login").text
+    assert "Too many tries. Wait a moment and try again." in html
+    assert "尝试次数过多。请稍等后再试。" in html
+    assert "試得太多。等一陣再試。" in html
+    assert "response.status === 429" in html
+    assert "valid_window" not in html
+    assert "TOTP_IP" not in html
+
+
+def test_budget_id_stable_across_sliding_remint_and_legacy_cookie(monkeypatch):
+    _enable(monkeypatch)
+    t0 = 1_700_000_000
+    monkeypatch.setattr(totp_gate, "_now_ts", lambda: t0)
+    first = totp_gate.mint_session_token()
+    assert first is not None and first.count(".") == 2
+    budget_id = totp_gate.session_budget_id(first)
+    assert budget_id
+    monkeypatch.setattr(totp_gate, "_now_ts", lambda: t0 + 60)
+    second = totp_gate.mint_session_token(first)
+    assert totp_gate.session_budget_id(second) == budget_id
+    assert TEST_SECRET not in first
+    assert TEST_SECRET not in budget_id
+
+    secret = totp_gate.current_secret()
+    assert secret
+    exp = t0 + 60 + totp_gate.SESSION_MAX_AGE_S
+    payload = str(exp)
+    sig = hmac.new(totp_gate._signing_key(secret), payload.encode(), hashlib.sha256).hexdigest()
+    legacy = f"{payload}.{sig}"
+    assert totp_gate.session_valid(legacy)
+    legacy_id = totp_gate.session_budget_id(legacy)
+    carried = totp_gate.mint_session_token(legacy)
+    assert carried is not None and carried.count(".") == 2
+    assert totp_gate.session_budget_id(carried) == legacy_id
+    assert TEST_SECRET not in legacy
 
 
 def test_portal_js_has_visible_logout_control():

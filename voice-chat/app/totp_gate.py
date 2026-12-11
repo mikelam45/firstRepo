@@ -16,11 +16,20 @@ the gate stays on. Session cookie is HttpOnly after a valid 6-digit code.
 On HTTPS (LINGOCOACH_HTTPS=1 / X-Forwarded-Proto), the cookie also sets Secure.
 
 ``lc_session`` is a sliding **40-minute idle timeout** (``SESSION_MAX_AGE_S``).
-The cookie value is a signed expiry timestamp; each authenticated HTML/API
-request remints it so active use stays signed in. After 40 minutes without a
-request, the next HTML hit 303s to ``/login`` and APIs return 401
-``session_expired``. POST ``/logout`` (or ``/api/totp/logout``) clears the
-cookie. Never log the secret or the session token.
+The cookie value is ``expiry.session_id.hmac`` (HttpOnly, SameSite=Lax,
+Secure on HTTPS). The session id is minted at login and kept across sliding
+remints so spend limits stay on one caller. A legacy ``expiry.hmac`` cookie
+still validates; the first remint carries a stable id derived from that
+signature. After 40 minutes without a request, the next HTML hit 303s to
+``/login`` and APIs return 401 ``session_expired``. POST ``/logout`` (or
+``/api/totp/logout``) clears the cookie. Never log the secret, the code, or
+the session token.
+
+An accepted login code is stored only as a short-lived HMAC (not the digits)
+for ``ACCEPTED_CODE_TTL_S``, so the same code cannot mint a second session
+while it is still inside ``VALID_WINDOW``. ``/api/totp/verify`` rate limits
+are in ``app.limits`` (5 failures per IP and 40 process-wide per 15 minutes,
+then HTTP 429). A correct code during that lockout is still rejected.
 """
 
 from __future__ import annotations
@@ -49,6 +58,10 @@ DIGITS = 6
 PERIOD_SECONDS = 30
 # ±2 steps (60–90s): VPS clock vs iPhone NTP; pyotp default valid_window=0 is too tight.
 VALID_WINDOW = 2
+# A code that matched the newest step (now+VALID_WINDOW) stays valid for
+# another VALID_WINDOW steps, plus the remainder of the current step.
+# Hold the replay hash that long. Do not shrink VALID_WINDOW to make this shorter.
+ACCEPTED_CODE_TTL_S = (2 * VALID_WINDOW + 1) * PERIOD_SECONDS
 _BASE32_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +71,8 @@ _secret: str | None = None
 _enabled: bool = False
 _just_created: bool = False
 _configured: bool = False
+# HMAC digest → monotonic expiry. Never stores the 6-digit code.
+_accepted: dict[str, float] = {}
 
 
 def secret_file_path() -> Path:
@@ -71,6 +86,7 @@ def reset_for_tests() -> None:
     _enabled = False
     _just_created = False
     _configured = False
+    _accepted.clear()
 
 
 def normalize_secret(raw: str | None) -> str:
@@ -238,29 +254,129 @@ def _signing_key(secret: str) -> bytes:
     return hashlib.sha256(f"lingocoach-session:{secret}".encode("utf-8")).digest()
 
 
-def mint_session_token() -> str | None:
+def _code_digits(code: str) -> str:
+    return "".join(ch for ch in str(code) if ch.isdigit())
+
+
+def _accepted_digest(digits: str) -> str:
+    """HMAC of the digits. The map never keeps the code itself."""
+    return hmac.new(
+        _signing_key(_secret or ""),
+        f"accepted-totp:{digits}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _purge_accepted() -> None:
+    now = time.monotonic()
+    expired = [key for key, until in _accepted.items() if until <= now]
+    for key in expired:
+        _accepted.pop(key, None)
+
+
+def accepted_code_replayed(code: str) -> bool:
+    """True when this code was already accepted and is still inside the hold window."""
+    ensure_configured()
+    digits = _code_digits(code)
+    if len(digits) != DIGITS or not _secret:
+        return False
+    _purge_accepted()
+    return _accepted_digest(digits) in _accepted
+
+
+def remember_accepted_code(code: str) -> None:
+    """Remember a hash of an accepted code until it can no longer fall in VALID_WINDOW."""
+    ensure_configured()
+    digits = _code_digits(code)
+    if len(digits) != DIGITS or not _secret:
+        return
+    _accepted[_accepted_digest(digits)] = time.monotonic() + ACCEPTED_CODE_TTL_S
+    _purge_accepted()
+
+
+def _valid_sid(sid: str) -> bool:
+    return len(sid) == 32 and all(ch in "0123456789abcdef" for ch in sid)
+
+
+def _token_parts(token: str | None) -> tuple[int, str, str] | None:
+    """Return ``(exp, sid, sig)``. Legacy cookies have an empty sid."""
+    if not token:
+        return None
+    pieces = token.split(".")
+    if len(pieces) == 2:
+        exp_s, sig = pieces
+        sid = ""
+    elif len(pieces) == 3:
+        exp_s, sid, sig = pieces
+        if not _valid_sid(sid):
+            return None
+    else:
+        return None
+    if not sig:
+        return None
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return None
+    return exp, sid, sig
+
+
+def _legacy_sid(sig: str) -> str:
+    """Stable id for a pre-session-id cookie, so the first remint does not reset spend."""
+    return hmac.new(
+        _signing_key(_secret or ""),
+        f"legacy-sid:{sig}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+
+
+def mint_session_token(previous: str | None = None) -> str | None:
+    """Mint ``expiry.session_id.hmac``. ``previous`` keeps the same session id."""
     ensure_configured()
     if not _secret:
         return None
+    sid = ""
+    if previous and session_valid(previous):
+        parsed = _token_parts(previous)
+        if parsed:
+            _exp, carried, sig = parsed
+            sid = carried or _legacy_sid(sig)
+    if not _valid_sid(sid):
+        sid = secrets.token_hex(16)
     exp = _now_ts() + SESSION_MAX_AGE_S
-    payload = str(exp)
+    payload = f"{exp}.{sid}"
     sig = hmac.new(_signing_key(_secret), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
 def session_valid(token: str | None) -> bool:
     ensure_configured()
-    if not _secret or not token:
+    parsed = _token_parts(token)
+    if not _secret or not parsed:
         return False
-    try:
-        payload, sig = token.split(".", 1)
-        exp = int(payload)
-    except (ValueError, AttributeError):
-        return False
+    exp, sid, sig = parsed
     if exp < _now_ts():
         return False
+    payload = f"{exp}.{sid}" if sid else str(exp)
     expected = hmac.new(_signing_key(_secret), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, sig)
+
+
+def session_budget_id(token: str | None) -> str | None:
+    """Stable spend-limit id. HMAC of the session id, not the raw cookie."""
+    ensure_configured()
+    if not _secret or not session_valid(token):
+        return None
+    parsed = _token_parts(token)
+    if not parsed:
+        return None
+    _exp, sid, sig = parsed
+    material = sid if sid else _legacy_sid(sig)
+    return hmac.new(
+        _signing_key(_secret),
+        f"lingocoach-budget:{material}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def session_error(token: str | None) -> str:

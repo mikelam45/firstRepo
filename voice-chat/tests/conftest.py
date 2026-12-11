@@ -21,11 +21,13 @@ def _clear_openrouter_key():
 
 @pytest.fixture(autouse=True)
 def _clear_rate_limit():
-    from app.limits import LIMITER
+    from app.limits import LIMITER, TOTP_LIMITER
 
     LIMITER.reset()
+    TOTP_LIMITER.reset()
     yield
     LIMITER.reset()
+    TOTP_LIMITER.reset()
 
 
 @pytest.fixture(autouse=True)

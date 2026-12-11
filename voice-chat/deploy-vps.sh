@@ -538,13 +538,13 @@ run_podman() {
     if grep -qE '^[[:space:]]*(export[[:space:]]+)?(LINGOCOACH_TOTP_SECRET|TOTP_SECRET)=' "$env_file"; then
       echo "LingoCoach: TOTP gate will be enabled (secret from env file)."
     else
-      echo "LingoCoach: TOTP not in env file (optional: add LINGOCOACH_TOTP_SECRET=…)."
+      echo "LingoCoach: TOTP not in env file. A public host must set LINGOCOACH_TOTP_SECRET. The process still starts; local 127.0.0.1 without a secret stays open."
     fi
   else
     echo "LingoCoach: no env file found."
     echo "  Create ${HOME}/lingocoach.env (mode 600) with:"
     echo "    OPENROUTER_API_KEY=..."
-    echo "    LINGOCOACH_TOTP_SECRET=...   # optional; recommended on a public VPS"
+    echo "    LINGOCOACH_TOTP_SECRET=...   # required on a public host; unset stays open for local dev"
     echo "  Or voice-chat/.env. App still starts; live turns need the key."
   fi
 

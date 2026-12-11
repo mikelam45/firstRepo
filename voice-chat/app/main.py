@@ -3,6 +3,10 @@
 TOTP: set LINGOCOACH_TOTP_SECRET or TOTP_SECRET (base32), or run
 `python -m app.totp_setup` to write voice-chat/.totp_secret, then open
 Authenticator and enter the code at /login. Unset secret = gate off (dev).
+A public host must set LINGOCOACH_TOTP_SECRET; local 127.0.0.1 still boots
+without one. Login guesses are capped per IP and process-wide (see
+app.limits). Turn and review spend ignores X-Client-Id: session id when
+the gate is on, plus an IP ceiling and a process-wide ceiling.
 One-time enroll page: `python -m app.totp_qr` → GET /setup/qr?token=…
 (open on Mac Chrome; in Google Authenticator tap + → Enter a setup key.
 Do not scan with iPhone Camera — it opens Apple Passwords, not GA).
@@ -28,7 +32,7 @@ from app.ielts_prompts import DIAGNOSTIC, gloss_for, public_bank
 from app.ielts_review import handle_review, validate_review_request
 from app.ielts_writing import PROMPTS as WRITING_PROMPTS
 from app.ielts_writing import check_script
-from app.limits import LIMITER
+from app import limits as spend_limits
 from app.partners import all_partners, public_partner
 from app.scenarios import enabled_scenarios, public_scenario
 from app import totp_gate
@@ -60,6 +64,53 @@ def request_is_https(request: Request) -> bool:
     # HTTPS proxy mode: public access is https:// only; set Secure even if the
     # header is missing (e.g. health check or misconfigured proxy).
     return True
+
+
+_PROXY_FLAGS = {"1", "true", "yes", "on"}
+
+
+def _proxy_mode() -> bool:
+    """True when Caddy is the trusted proxy (deploy-vps.sh --https)."""
+    return os.environ.get("LINGOCOACH_HTTPS", "").strip().lower() in _PROXY_FLAGS
+
+
+def source_ip(request: Request) -> str:
+    """Address for rate limits. The client cannot rename this.
+
+    X-Forwarded-For is used only in proxy mode. Caddy appends the connecting
+    client, so the last hop is the one we saw. Otherwise the header is
+    ignored and the socket peer is used (HTTP mode binds the public port
+    directly). Direct hits on loopback uvicorn can still set the header;
+    that port is not published when --https is on.
+    """
+    peer = request.client.host if request.client and request.client.host else "unknown"
+    if not _proxy_mode():
+        return peer
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    return hops[-1] if hops else peer
+
+
+def _budget_checks(request: Request, kind: str) -> list[tuple[str, int, float]]:
+    """Session (gate on) + IP + process. Never the X-Client-Id header."""
+    if kind == "turn":
+        session_limit = spend_limits.TURN_SESSION_LIMIT
+        ip_limit = spend_limits.TURN_IP_LIMIT
+        global_limit = spend_limits.TURN_GLOBAL_LIMIT
+        window = spend_limits.TURN_WINDOW_S
+    else:
+        session_limit = spend_limits.REVIEW_SESSION_LIMIT
+        ip_limit = spend_limits.REVIEW_IP_LIMIT
+        global_limit = spend_limits.REVIEW_GLOBAL_LIMIT
+        window = spend_limits.REVIEW_WINDOW_S
+    checks: list[tuple[str, int, float]] = []
+    if totp_gate.is_enabled():
+        budget_id = totp_gate.session_budget_id(request.cookies.get(totp_gate.COOKIE_NAME))
+        if budget_id:
+            checks.append((f"{kind}:session:{budget_id}", session_limit, window))
+    checks.append((f"{kind}:ip:{source_ip(request)}", ip_limit, window))
+    checks.append((f"{kind}:global", global_limit, window))
+    return checks
 
 
 def _session_cookie_flags(request: Request) -> dict:
@@ -107,7 +158,7 @@ class TotpMiddleware(BaseHTTPMiddleware):
         token = request.cookies.get(totp_gate.COOKIE_NAME)
         if totp_gate.session_valid(token):
             response = await call_next(request)
-            fresh = totp_gate.mint_session_token()
+            fresh = totp_gate.mint_session_token(token)
             if fresh:
                 attach_session_cookie(response, request, fresh)
             return response
@@ -164,20 +215,60 @@ def setup_qr_page(request: Request):
     )
 
 
+def _totp_limited(retry: int) -> JSONResponse:
+    """429 that does not say whether the submitted code was correct."""
+    logger.info("totp_verify result=limited")
+    return JSONResponse(
+        {"error": "too_many_attempts"},
+        status_code=429,
+        headers={"Retry-After": str(retry)},
+    )
+
+
 @app.post("/api/totp/verify")
 async def totp_verify(request: Request):
+    """Check a login code. Never logs the code or the TOTP secret.
+
+    The body is read first. Lockout is then decided and the failure is
+    recorded with no further await, so parallel requests cannot all pass
+    the counter. A correct code is not checked while locked (still 429).
+    """
     if not totp_gate.is_enabled():
         return JSONResponse({"error": "totp_disabled"}, status_code=404)
+    ip = source_ip(request)
     try:
         body = await request.json()
     except Exception:
+        body = None
+        parse_ok = False
+    else:
+        parse_ok = isinstance(body, dict)
+
+    locked, retry = spend_limits.totp_locked(ip)
+    if locked:
+        return _totp_limited(retry)
+
+    if not parse_ok:
+        spend_limits.note_totp_failure(ip)
+        logger.info("totp_verify result=invalid_request")
         return JSONResponse({"error": "invalid_request"}, status_code=400)
-    code = body.get("code") if isinstance(body, dict) else None
-    if not totp_gate.verify_code(str(code or "")):
+
+    # Local name only. Do not log it, and do not put it on the response.
+    submitted = str(body.get("code") or "") if isinstance(body, dict) else ""
+    if not totp_gate.verify_code(submitted):
+        spend_limits.note_totp_failure(ip)
+        logger.info("totp_verify result=invalid_code")
+        return JSONResponse({"error": "invalid_code"}, status_code=401)
+    if totp_gate.accepted_code_replayed(submitted):
+        # Same status as a wrong code so this response does not confirm a hit.
+        logger.info("totp_verify result=invalid_code")
         return JSONResponse({"error": "invalid_code"}, status_code=401)
     token = totp_gate.mint_session_token()
     if not token:
         return JSONResponse({"error": "totp_disabled"}, status_code=404)
+    totp_gate.remember_accepted_code(submitted)
+    spend_limits.clear_totp_ip(ip)
+    logger.info("totp_verify result=ok")
     response = JSONResponse({"ok": True})
     attach_session_cookie(response, request, token)
     return response
@@ -288,8 +379,7 @@ async def turn(request: Request):
         return _error(ServiceError(400, "invalid_request", "Body must be JSON."))
     try:
         payload = validate_request(body)
-        client_id = request.headers.get("x-client-id") or "anonymous"
-        allowed, retry = LIMITER.allow(f"turn:{client_id}", 30, 10 * 60)
+        allowed, retry = spend_limits.LIMITER.allow_all(_budget_checks(request, "turn"))
         if not allowed:
             raise ServiceError(429, "slow_down", "Too many turns. Wait a moment.", retry)
         result = handle_turn(payload)
@@ -318,8 +408,7 @@ async def ielts_review(request: Request):
         return _error(ServiceError(400, "invalid_request", "Body must be JSON."))
     try:
         payload = validate_review_request(body)
-        client_id = request.headers.get("x-client-id") or "anonymous"
-        allowed, retry = LIMITER.allow(f"review:{client_id}", 40, 30 * 60)
+        allowed, retry = spend_limits.LIMITER.allow_all(_budget_checks(request, "review"))
         if not allowed:
             raise ServiceError(429, "slow_down", "Too many turns. Wait a moment.", retry)
         result = handle_review(payload, _provider())
