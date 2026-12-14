@@ -13,6 +13,12 @@ Example (operator-supplied VPS host):
 
 `https://103-195-5-86.as-cloud-xip.com:8066/`
 
+Same `:8066` listener, its own Let's Encrypt certificate:
+
+`https://service.novabeasthk.com:8066/`
+
+DNS for that name: **A** record `service.novabeasthk.com` → **103.195.5.86**. Inbound **TCP 80** (ACME HTTP-01) and **TCP 8066** (HTTPS) must be open, or certificate issuance for `service.novabeasthk.com` fails. `default_sni` and `fallback_sni` stay `103-195-5-86.as-cloud-xip.com`, so a ClientHello with no SNI or with the raw IP still presents the xip certificate. A ClientHello with SNI `service.novabeasthk.com` presents that name's own certificate.
+
 This is **not** the usual `https://YOUR_DOMAIN/` on port 443. Include `:8066` in the URL.
 
 This cloud agent has **no SSH credentials** for your VPS. Run the steps below on the VPS yourself. **Never invent a hostname** — use the DNS name you control (`LINGOCOACH_DOMAIN`).
@@ -219,6 +225,7 @@ Optional overrides (defaults match the canonical URL):
 |-----|---------|------|
 | `LINGOCOACH_HTTPS_PORT` / `HTTPS_PORT` | `8066` | Public TLS listen port (in the URL) |
 | `LINGOCOACH_INTERNAL_PORT` / `INTERNAL_PORT` | `18066` | Loopback upstream for the app |
+| `LINGOCOACH_EXTRA_DOMAINS` | `service.novabeasthk.com` | Extra names on the same `:8066` listener (comma or space separated). Each gets its own Let's Encrypt certificate. `none` or empty serves only `LINGOCOACH_DOMAIN`. |
 
 ```bash
 # DNS first: A/AAAA → this VPS, then:
@@ -251,7 +258,7 @@ What `--https` does:
 2. Sets `LINGOCOACH_HTTPS=1` so the TOTP `lc_session` cookie gets the **Secure** flag (and trusts `X-Forwarded-Proto` from the proxy).
 3. Installs official **Caddy >= 2.10** when the installed binary is older (Ubuntu 2.6.x is not enough).
 4. Renders `Caddyfile.template` → `/etc/caddy/Caddyfile` with your domain and ports (validates with `caddy validate`) and restarts Caddy.
-5. Caddy obtains a Let's Encrypt certificate (HTTP-01 on **:80**), serves **`https://YOUR_DOMAIN:8066/`**, and redirects plain **HTTP :80** → that HTTPS URL. The site address is exactly `https://YOUR_DOMAIN:8066`. `default_sni` and `fallback_sni` are that same hostname, so a ClientHello with no SNI or with the raw IP still presents this certificate instead of aborting.
+5. Caddy obtains a Let's Encrypt certificate (HTTP-01 on **:80**) for **`LINGOCOACH_DOMAIN`** and for each `LINGOCOACH_EXTRA_DOMAINS` name (default **`service.novabeasthk.com`**). Both names are one site block on **`:8066`**, reverse-proxied to the same upstream. Caddy issues **one certificate per name** (not one combined SAN). `default_sni` and `fallback_sni` stay the primary hostname, so a ClientHello with no SNI or with the raw IP still presents that certificate. SNI `service.novabeasthk.com` presents that name's own certificate. Plain **HTTP :80** redirects each host to `https://<that-host>:8066`.
 6. Speaks **TLS 1.2 and TLS 1.3**, **HTTP/1.1 and HTTP/2 only** (HTTP/3 / QUIC is off). The response sends `Alt-Svc: clear` and does **not** send HSTS. UDP 8066 is not required.
 7. Checks `https://127.0.0.1:8066` with openssl: the handshake must not be `alert internal error`, the certificate subject must be your domain (not Caddy’s internal CA), and the headers must not include `Strict-Transport-Security` or `alt-svc: h3`.
 
@@ -272,7 +279,9 @@ curl -fsS https://103-195-5-86.as-cloud-xip.com:8066/health
 
 Companion-only (app already running on loopback): set `LINGOCOACH_DOMAIN` and re-run `./deploy-vps.sh --https` — it rewrites Caddy and restarts/replaces the container bind as needed.
 
-Template: `voice-chat/Caddyfile.template` (placeholders only; no hardcoded “default” domain in the script — the example above is documentation for the operator’s host).
+Template: `voice-chat/Caddyfile.template` (placeholders only). The primary name is always `LINGOCOACH_DOMAIN`. The extra-name default `service.novabeasthk.com` is `DEFAULT_EXTRA_DOMAINS` in `deploy-vps.sh`, so `./deploy-vps.sh --https` includes it without another flag. `LINGOCOACH_DOMAIN=103-195-5-86.as-cloud-xip.com` keeps working. Set `LINGOCOACH_EXTRA_DOMAINS=none` to serve only the primary name.
+
+**DNS for `service.novabeasthk.com` (required):** an **A** record to **103.195.5.86**, and inbound **TCP 80** and **TCP 8066** open. If either is missing, ACME for that name fails. Do not add other names unless you set `LINGOCOACH_EXTRA_DOMAINS`.
 
 **ACME note:** HTTP-01 needs **:80**. If :80 cannot be opened, use DNS challenge or TLS-ALPN (advanced; not the default path in `deploy-vps.sh`). Do not switch the site to `tls internal` — that is a private CA, and a missing public certificate is what makes Caddy send TLS alert 80.
 
@@ -329,6 +338,15 @@ echo | openssl s_client -connect 127.0.0.1:8066 \
 
 curl -sI --connect-timeout 5 --max-time 15 \
   https://103-195-5-86.as-cloud-xip.com:8066/health
+
+# Extra name on the same listener. subject must be service.novabeasthk.com
+# (its own certificate), not only the xip name.
+echo | openssl s_client -connect 127.0.0.1:8066 \
+  -servername service.novabeasthk.com 2>&1 \
+  | egrep 'subject=|issuer=|Protocol|Cipher|Verify return|alert'
+
+curl -sI --connect-timeout 10 --max-time 20 \
+  https://service.novabeasthk.com:8066/health
 ```
 
 `curl` must **not** show `strict-transport-security` or `alt-svc: h3`. `alt-svc: clear` is expected. A 401 from `/health` is the TOTP gate, not a TLS failure.
@@ -546,6 +564,15 @@ curl -v --connect-timeout 5 --max-time 10 http://103-195-5-86.as-cloud-xip.com/
 # expect 301 → https://…:8066/
 curl -v --connect-timeout 5 --max-time 10 https://103-195-5-86.as-cloud-xip.com:8066/
 # if this hangs at "Trying …:8066", the panel is still blocking 8066
+
+# Extra name (DNS A → 103.195.5.86, TCP 80 and 8066 open):
+curl -v --connect-timeout 5 --max-time 15 https://service.novabeasthk.com:8066/
+echo | openssl s_client -connect service.novabeasthk.com:8066 \
+  -servername service.novabeasthk.com 2>&1 \
+  | egrep 'subject=|issuer=|Protocol|Verify return|alert'
+echo | openssl s_client -connect 103-195-5-86.as-cloud-xip.com:8066 \
+  -servername 103-195-5-86.as-cloud-xip.com 2>&1 \
+  | egrep 'subject=|issuer=|Protocol|Verify return|alert'
 ```
 
 **Optional — TLS on `:443` instead** (avoids odd-port blocks when providers only allow 80/443):

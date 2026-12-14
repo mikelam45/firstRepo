@@ -6,7 +6,8 @@
 #
 # Never prints the OpenRouter key. Never copies secrets into the image or git.
 # Never invents a public hostname — HTTPS needs LINGOCOACH_DOMAIN (or DOMAIN /
-# VPS_HOST) that you supply.
+# VPS_HOST) that you supply. Extra names default to service.novabeasthk.com
+# (LINGOCOACH_EXTRA_DOMAINS; "none" or empty serves only the primary name).
 #
 # Usage (from voice-chat/ on the VPS):
 #   ./deploy-vps.sh              # build + run (podman) or restart.sh
@@ -20,6 +21,7 @@
 #   PORT=8066 ./deploy-vps.sh
 #
 # HTTPS public URL form: https://DOMAIN:HTTPS_PORT/  (default HTTPS_PORT=8066)
+# Also https://service.novabeasthk.com:8066/ unless LINGOCOACH_EXTRA_DOMAINS=none.
 # ACME HTTP-01 still needs port 80 open. App binds loopback INTERNAL_PORT (18066).
 # Day-2 ops: ./lingocoachctl.sh start|stop|restart|status|stop-all|qr
 set -euo pipefail
@@ -31,6 +33,11 @@ cd "$SCRIPT_DIR"
 PORT="${PORT:-8066}"
 HTTPS_PORT="${LINGOCOACH_HTTPS_PORT:-${HTTPS_PORT:-8066}}"
 INTERNAL_PORT="${LINGOCOACH_INTERNAL_PORT:-${INTERNAL_PORT:-18066}}"
+# Same :8066 listener as LINGOCOACH_DOMAIN. Caddy obtains a separate Let's Encrypt
+# certificate per name (it does not bundle them into one SAN cert). Unset uses
+# this default so the VPS deploy includes it without an extra flag. Set
+# LINGOCOACH_EXTRA_DOMAINS=none (or empty) to serve only the primary name.
+DEFAULT_EXTRA_DOMAINS="service.novabeasthk.com"
 IMAGE="${LINGOCOACH_IMAGE:-lingocoach:revOct23}"
 CONTAINER_NAME="${LINGOCOACH_CONTAINER:-lingocoach}"
 MODE="auto" # auto | podman | local
@@ -44,7 +51,7 @@ for arg in "$@"; do
     --podman) MODE="podman" ;;
     --https) HTTPS=1 ;;
     -h|--help)
-      sed -n '2,22p' "${SCRIPT_DIR}/deploy-vps.sh"
+      sed -n '2,26p' "${SCRIPT_DIR}/deploy-vps.sh"
       exit 0
       ;;
     *)
@@ -75,6 +82,24 @@ resolve_env_file() {
   return 1
 }
 
+# Strip scheme, path, port, and surrounding quotes/whitespace. Prints the host.
+normalize_domain() {
+  local d="$1"
+  d="${d#"${d%%[![:space:]]*}"}"
+  d="${d%"${d##*[![:space:]]}"}"
+  d="${d#\"}"
+  d="${d%\"}"
+  d="${d#\'}"
+  d="${d%\'}"
+  d="${d#"${d%%[![:space:]]*}"}"
+  d="${d%"${d##*[![:space:]]}"}"
+  d="${d#http://}"
+  d="${d#https://}"
+  d="${d%%/*}"
+  d="${d%%:*}"
+  printf '%s' "$d"
+}
+
 # Public DNS name for Let's Encrypt. Never invent one.
 # Prefers the shell env; if unset, reads LINGOCOACH_DOMAIN / DOMAIN / VPS_HOST
 # from ~/lingocoach.env (or voice-chat/.env) so a single secrets file is enough.
@@ -86,21 +111,10 @@ resolve_domain() {
       line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(LINGOCOACH_DOMAIN|DOMAIN|VPS_HOST)=' "$f" | head -n1 || true)"
       if [[ -n "$line" ]]; then
         d="${line#*=}"
-        d="${d#\"}"
-        d="${d%\"}"
-        d="${d#\'}"
-        d="${d%\'}"
       fi
     fi
   fi
-  d="${d#"${d%%[![:space:]]*}"}"
-  d="${d%"${d##*[![:space:]]}"}"
-  # Strip accidental scheme / path / trailing slash / port
-  d="${d#http://}"
-  d="${d#https://}"
-  d="${d%%/*}"
-  d="${d%%:*}"
-  printf '%s' "$d"
+  normalize_domain "$d"
 }
 
 # Host port the app (uvicorn/Podman publish) listens on.
@@ -176,6 +190,90 @@ refuse_placeholder_domain() {
   esac
 }
 
+# Letters, digits, dots, hyphens only — blocks Caddyfile injection.
+validate_domain_syntax() {
+  local domain="$1"
+  if [[ "$domain" == *" "* || "$domain" == *$'\n'* || "$domain" == *$'\t'* || "$domain" == *"{"* || "$domain" == *"}"* ]]; then
+    echo "Invalid domain (whitespace or braces)." >&2
+    exit 1
+  fi
+  if [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    echo "Invalid domain (use letters, digits, dots, and hyphens only)." >&2
+    exit 1
+  fi
+  # A public ACME name needs at least one dot. Single labels ("not", "a")
+  # must not be accepted just because they contain no spaces.
+  if [[ "$domain" != *.* || "$domain" == .* || "$domain" == *. || "$domain" == *..* ]]; then
+    echo "Invalid domain (need a DNS name with a dot)." >&2
+    exit 1
+  fi
+}
+
+# Raw extra-domain string. Shell wins, then ~/lingocoach.env, then the default.
+# "none" or "-" clears the list. An empty shell value also clears it.
+# Comma- or whitespace-separated. Do not run the whole string through
+# normalize_domain — that would strip the port off only the last name.
+resolve_extra_domains_raw() {
+  local raw="" line f
+  if [[ -v LINGOCOACH_EXTRA_DOMAINS ]]; then
+    raw="$LINGOCOACH_EXTRA_DOMAINS"
+  elif f="$(resolve_env_file)"; then
+    line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?LINGOCOACH_EXTRA_DOMAINS=' "$f" | head -n1 || true)"
+    if [[ -n "$line" ]]; then
+      raw="${line#*=}"
+    else
+      raw="$DEFAULT_EXTRA_DOMAINS"
+    fi
+  else
+    raw="$DEFAULT_EXTRA_DOMAINS"
+  fi
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ ${#raw} -ge 2 && "${raw:0:1}" == '"' && "${raw: -1}" == '"' ]]; then
+    raw="${raw:1:${#raw}-2}"
+  elif [[ ${#raw} -ge 2 && "${raw:0:1}" == "'" && "${raw: -1}" == "'" ]]; then
+    raw="${raw:1:${#raw}-2}"
+  fi
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  case "$raw" in
+    none|NONE|-) raw="" ;;
+  esac
+  printf '%s' "$raw"
+}
+
+# Literal placeholder replace. ${var//pat/repl} treats "/" in the replacement
+# as the end of the replacement, so site addresses (https://…) cannot use it.
+replace_placeholder() {
+  local text="$1" key="$2" val="$3" out=""
+  while [[ "$text" == *"$key"* ]]; do
+    out+="${text%%"$key"*}${val}"
+    text="${text#*"$key"}"
+  done
+  printf '%s' "${out}${text}"
+}
+
+# One extra hostname per line, excluding the primary. Validates each name.
+extra_domain_lines() {
+  local primary="$1"
+  local raw token d seen=" ${primary} "
+  raw="$(resolve_extra_domains_raw)"
+  [[ -n "$raw" ]] || return 0
+  raw="${raw//,/$'\n'}"
+  raw="${raw//[[:space:]]/$'\n'}"
+  while IFS= read -r token || [[ -n "$token" ]]; do
+    d="$(normalize_domain "$token")"
+    [[ -n "$d" ]] || continue
+    if [[ "$seen" == *" ${d} "* ]]; then
+      continue
+    fi
+    refuse_placeholder_domain "$d"
+    validate_domain_syntax "$d"
+    seen+="${d} "
+    printf '%s\n' "$d"
+  done <<< "$raw"
+}
+
 render_caddyfile() {
   local domain="$1"
   local template="${SCRIPT_DIR}/Caddyfile.template"
@@ -198,18 +296,12 @@ render_caddyfile() {
       echo "Invalid ACME email." >&2
       exit 1
     fi
-    email_line="$(printf '\temail %s' "$email")"
+    # Leading newline so an empty value does not leave a blank line in the global block.
+    email_line="$(printf '\n\temail %s' "$email")"
   fi
 
   # Substitute placeholders. Domain must not contain spaces or newlines.
-  if [[ "$domain" == *" "* || "$domain" == *$'\n'* || "$domain" == *"{"* || "$domain" == *"}"* ]]; then
-    echo "Invalid domain (whitespace or braces)." >&2
-    exit 1
-  fi
-  if [[ ! "$domain" =~ ^[A-Za-z0-9.-]+$ ]]; then
-    echo "Invalid domain (use letters, digits, dots, and hyphens only)." >&2
-    exit 1
-  fi
+  validate_domain_syntax "$domain"
   if [[ ! "$HTTPS_PORT" =~ ^[0-9]+$ || ! "$INTERNAL_PORT" =~ ^[0-9]+$ ]]; then
     echo "HTTPS_PORT and INTERNAL_PORT must be numeric." >&2
     exit 1
@@ -219,13 +311,25 @@ render_caddyfile() {
     echo "  Caddy binds the public TLS port; the app binds loopback INTERNAL_PORT." >&2
     exit 1
   fi
+  local http_extra="" https_extra="" extra extra_list
+  extra_list="$(extra_domain_lines "$domain")"
+  if [[ -n "$extra_list" ]]; then
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] || continue
+      http_extra+=", http://${extra}"
+      https_extra+=", https://${extra}:${HTTPS_PORT}"
+    done <<< "$extra_list"
+  fi
 
   local content
   content="$(cat "$template")"
-  content="${content//__LINGOCOACH_DOMAIN__/${domain}}"
-  content="${content//__HTTPS_PORT__/${HTTPS_PORT}}"
-  content="${content//__INTERNAL_PORT__/${INTERNAL_PORT}}"
-  content="${content//__ACME_EMAIL_LINE__/${email_line}}"
+  # Extra placeholders first so a hostname cannot eat them.
+  content="$(replace_placeholder "$content" "__LINGOCOACH_HTTP_EXTRA__" "$http_extra")"
+  content="$(replace_placeholder "$content" "__LINGOCOACH_HTTPS_EXTRA__" "$https_extra")"
+  content="$(replace_placeholder "$content" "__LINGOCOACH_DOMAIN__" "$domain")"
+  content="$(replace_placeholder "$content" "__HTTPS_PORT__" "$HTTPS_PORT")"
+  content="$(replace_placeholder "$content" "__INTERNAL_PORT__" "$INTERNAL_PORT")"
+  content="$(replace_placeholder "$content" "__ACME_EMAIL_LINE__" "$email_line")"
   # Opening /dev/stdout for redirect fails with ENXIO when stdout is a pipe.
   if [[ "$out" == "/dev/stdout" ]]; then
     printf '%s\n' "$content"
@@ -337,6 +441,17 @@ install_caddy_https() {
   refuse_placeholder_domain "$domain"
 
   echo "LingoCoach: HTTPS https://${domain}:${HTTPS_PORT}/ (Caddy → 127.0.0.1:${INTERNAL_PORT})"
+  echo "LingoCoach: default_sni and fallback_sni are ${domain} (no SNI / raw IP use this certificate)."
+  local extra_list extra
+  extra_list="$(extra_domain_lines "$domain")"
+  if [[ -n "$extra_list" ]]; then
+    echo "LingoCoach: same :${HTTPS_PORT} listener, separate Let's Encrypt certificate per name:"
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] || continue
+      echo "  https://${extra}:${HTTPS_PORT}/"
+    done <<< "$extra_list"
+    echo "  DNS: each extra name must A-record to this VPS. Inbound TCP 80 and ${HTTPS_PORT} must be open or ACME fails."
+  fi
   if [[ -n "${LINGOCOACH_ACME_EMAIL:-${ACME_EMAIL:-}}" ]]; then
     echo "LingoCoach: ACME account email is set (value not printed)."
   else
@@ -394,6 +509,12 @@ install_caddy_https() {
   fi
 
   echo "LingoCoach: Caddy is active. Visit https://${domain}:${HTTPS_PORT}/"
+  if [[ -n "$extra_list" ]]; then
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] || continue
+      echo "LingoCoach: also https://${extra}:${HTTPS_PORT}/"
+    done <<< "$extra_list"
+  fi
   echo "  ACME HTTP-01 uses :80 (keep 80/tcp open). Public TLS is :${HTTPS_PORT} (HTTP/1.1 + HTTP/2, no HTTP/3, no HSTS)."
   echo "  ufw: allow 80/tcp + ${HTTPS_PORT}/tcp. UDP ${HTTPS_PORT} is not required."
   echo "  App stays on 127.0.0.1:${INTERNAL_PORT}; that port stays closed to the internet."
@@ -406,22 +527,39 @@ install_caddy_https() {
 # response must not advertise HSTS or HTTP/3.
 confirm_public_tls() {
   local domain="$1"
-  local attempt
+  local attempt max=30 extra_list
+  extra_list="$(extra_domain_lines "$domain")"
+  if [[ -n "$extra_list" ]]; then
+    # A second HTTP-01 issuance often finishes after the primary certificate.
+    max=90
+  fi
   if ! command -v openssl >/dev/null 2>&1; then
     echo "LingoCoach: openssl is required to confirm the TLS listener." >&2
     echo "  sudo apt-get install -y openssl" >&2
     exit 1
   fi
-  echo "LingoCoach: confirming TLS on 127.0.0.1:${HTTPS_PORT} (up to 30s)…"
-  for ((attempt = 1; attempt <= 30; attempt++)); do
+  echo "LingoCoach: confirming TLS on 127.0.0.1:${HTTPS_PORT} (up to ${max}s)…"
+  for ((attempt = 1; attempt <= max; attempt++)); do
     if public_tls_ready "$domain" 2>/dev/null; then
       echo "LingoCoach: TLS ok for ${domain}:${HTTPS_PORT} (no internal_error alert, no HSTS, no HTTP/3)."
+      if [[ -n "$extra_list" ]]; then
+        echo "LingoCoach: TLS ok for extra name(s) on :${HTTPS_PORT} (each SNI presents its own certificate)."
+      fi
       return 0
     fi
     sleep 1
   done
   public_tls_ready "$domain" || true
   echo "LingoCoach: TLS check failed for https://${domain}:${HTTPS_PORT}/" >&2
+  if [[ -n "$extra_list" ]]; then
+    echo "  Extra names on the same listener also need a publicly trusted certificate:" >&2
+    local extra
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] || continue
+      echo "    https://${extra}:${HTTPS_PORT}/" >&2
+    done <<< "$extra_list"
+    echo "  DNS: each extra name must A-record to this VPS. Inbound TCP 80 and ${HTTPS_PORT} must be open or ACME fails." >&2
+  fi
   echo "  Chrome SSL_ERROR_INTERNAL_ERROR_ALERT is TLS alert 80 from Caddy." >&2
   echo "  See DEPLOY-VPS.md → Chrome SSL_ERROR_INTERNAL_ERROR_ALERT." >&2
   echo "  sudo journalctl -u caddy -n 80 --no-pager" >&2
@@ -429,15 +567,26 @@ confirm_public_tls() {
 }
 
 # Named SNI, empty SNI, and (when DNS resolves) the raw IP must all present
-# the hostname certificate. An unmatched name used to be alert 80.
+# the primary hostname certificate. An unmatched name used to be alert 80.
+# Each extra name must present its own certificate when that SNI is sent.
+# fallback_sni stays the primary, so a missing extra cert must not count as
+# success just because the xip certificate was substituted.
 public_tls_ready() {
-  local domain="$1" ip
+  local domain="$1" ip extra extra_list
   tls_probe_ok "$domain" "$domain" "SNI ${domain}" || return 1
   tls_probe_ok "$domain" "" "no SNI" || return 1
   tls_headers_ok "$domain" || return 1
   ip="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}' || true)"
   if [[ -n "$ip" && "$ip" != "$domain" ]]; then
     tls_probe_ok "$domain" "$ip" "SNI ${ip}" || return 1
+  fi
+  extra_list="$(extra_domain_lines "$domain")"
+  if [[ -n "$extra_list" ]]; then
+    while IFS= read -r extra; do
+      [[ -n "$extra" ]] || continue
+      tls_probe_ok "$extra" "$extra" "SNI ${extra}" || return 1
+      tls_headers_ok "$extra" || return 1
+    done <<< "$extra_list"
   fi
   return 0
 }
@@ -699,6 +848,8 @@ if [[ "$HTTPS" -eq 1 ]]; then
     exit 1
   fi
   refuse_placeholder_domain "$_early_domain"
+  validate_domain_syntax "$_early_domain"
+  extra_domain_lines "$_early_domain" >/dev/null
   if [[ "$HTTPS_PORT" == "$INTERNAL_PORT" ]]; then
     echo "HTTPS_PORT (${HTTPS_PORT}) and INTERNAL_PORT (${INTERNAL_PORT}) must differ." >&2
     exit 1

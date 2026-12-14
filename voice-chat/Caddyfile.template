@@ -4,18 +4,26 @@
 #
 # Access pattern (example host the operator gave):
 #   https://103-195-5-86.as-cloud-xip.com:8066/
+#   https://service.novabeasthk.com:8066/   (extra name; same listener)
 #
-# Requires: DNS A/AAAA for the domain → this VPS; port 80 open for ACME HTTP-01;
+# Requires: DNS A/AAAA for every name → this VPS; port 80 open for ACME HTTP-01;
 # public HTTPS on the HTTPS port (default 8066). App listens on 127.0.0.1 and the
 # internal port (default 18066) only. Do not publish the app itself on public 8066
 # when using --https (Caddy owns that port).
+#
+# deploy-vps.sh appends LINGOCOACH_EXTRA_DOMAINS (default service.novabeasthk.com)
+# onto the http:// and https:// site addresses. Caddy issues one Let's Encrypt
+# certificate per name, not one combined SAN certificate. default_sni and
+# fallback_sni stay the primary hostname so a ClientHello with no SNI, or with
+# the raw IP, still presents that certificate. A ClientHello whose SNI is an
+# extra name gets that name's own certificate.
 #
 # Chrome SSL_ERROR_INTERNAL_ERROR_ALERT is TLS alert 80 (internal_error). Caddy
 # sends that alert when the ClientHello name has no certificate (no SNI, or the
 # raw IP). Caddy also advertises HTTP/3 by default; on :8066 that Alt-Svc makes
 # Chrome try QUIC and can surface the same fatal alert. This file:
 #   - keeps a public ACME certificate (never Caddy's private CA)
-#   - uses default_sni + fallback_sni so an unmatched name still gets the hostname cert
+#   - uses default_sni + fallback_sni so an unmatched name still gets the primary cert
 #   - speaks HTTP/1.1 and HTTP/2 only (no HTTP/3)
 #   - allows TLS 1.2 and TLS 1.3
 #   - does not send HSTS (that would pin browsers to :443)
@@ -31,17 +39,19 @@
 	fallback_sni __LINGOCOACH_DOMAIN__
 	servers {
 		protocols h1 h2
-	}
-__ACME_EMAIL_LINE__
+	}__ACME_EMAIL_LINE__
 }
 
-# Plain HTTP on :80: leave ACME challenge paths alone; send browsers to HTTPS.
-http://__LINGOCOACH_DOMAIN__ {
+# Plain HTTP on :80: leave ACME challenge paths alone; send each host to its
+# own HTTPS URL on the public TLS port (so an extra name is not bounced to the
+# primary hostname).
+http://__LINGOCOACH_DOMAIN____LINGOCOACH_HTTP_EXTRA__ {
 	@not_acme not path /.well-known/acme-challenge/*
-	redir @not_acme https://__LINGOCOACH_DOMAIN__:__HTTPS_PORT__{uri} permanent
+	redir @not_acme https://{http.request.host}:__HTTPS_PORT__{uri} permanent
 }
 
-https://__LINGOCOACH_DOMAIN__:__HTTPS_PORT__ {
+# One site block, one :8066 listener. Each hostname gets its own certificate.
+https://__LINGOCOACH_DOMAIN__:__HTTPS_PORT____LINGOCOACH_HTTPS_EXTRA__ {
 	encode gzip
 	reverse_proxy 127.0.0.1:__INTERNAL_PORT__
 	tls {

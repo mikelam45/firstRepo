@@ -18,7 +18,7 @@ cd ~/lingocoach/voice-chat
 # or: ./deploy-vps.sh --https --systemd
 ```
 
-That binds the app to `127.0.0.1:18066` and puts **Caddy** in front on **`https://DOMAIN:8066/`** (Let’s Encrypt via :80, HTTP→HTTPS redirect to :8066). Visit `https://103-195-5-86.as-cloud-xip.com:8066/` — include **`:8066`**; this is not port-443 `https://DOMAIN/`. Details and firewall notes are in [voice-chat/DEPLOY-VPS.md](voice-chat/DEPLOY-VPS.md).
+That binds the app to `127.0.0.1:18066` and puts **Caddy** in front on **`https://DOMAIN:8066/`** (Let’s Encrypt via :80, HTTP→HTTPS redirect to :8066). Visit `https://103-195-5-86.as-cloud-xip.com:8066/` — include **`:8066`**; this is not port-443 `https://DOMAIN/`. The same listener also serves `https://service.novabeasthk.com:8066/` with its own certificate (`default_sni` / `fallback_sni` stay the xip name). DNS: `service.novabeasthk.com` **A** → `103.195.5.86`, and inbound TCP **80** and **8066** open, or ACME for that name fails. Details and firewall notes are in [voice-chat/DEPLOY-VPS.md](voice-chat/DEPLOY-VPS.md).
 
 ## TOTP unlock gate (optional locally, recommended on a VPS)
 
